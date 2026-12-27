@@ -104,9 +104,10 @@ func Target(shell Shell, name string, env Env) (loc Location, reason Reason, ok 
 			return Location{}, ReasonNoHome, false
 		}
 		dir := path.Join(env.Home, ".zsh", "completions")
+		escaped := strings.ReplaceAll(dir, "'", `'\''`)
 		return Location{
 			Path: path.Join(dir, "_"+name),
-			Note: fmt.Sprintf("add %s to fpath before compinit runs, as in fpath=(%s $fpath) in ~/.zshrc", dir, dir),
+			Note: fmt.Sprintf("add %s to fpath before compinit runs, as in fpath=('%s' $fpath) in ~/.zshrc", dir, escaped),
 		}, "", true
 	case Bash:
 		if windows {
@@ -141,9 +142,14 @@ func Target(shell Shell, name string, env Env) (loc Location, reason Reason, ok 
 			dir = path.Join(base, "powershell", "Completions")
 		}
 		file := path.Join(dir, name+".ps1")
+		// PowerShell treats the four typographic single quotes as apostrophes too.
+		escaped := file
+		for _, quote := range []string{"'", "\u2018", "\u2019", "\u201a", "\u201b"} {
+			escaped = strings.ReplaceAll(escaped, quote, quote+quote)
+		}
 		return Location{
 			Path: file,
-			Note: fmt.Sprintf("dot-source %s from $PROFILE, as in . '%s'", file, file),
+			Note: fmt.Sprintf("dot-source %s from $PROFILE, as in . '%s'", file, escaped),
 		}, "", true
 	default:
 		return Location{}, ReasonUnsupportedShell, false
