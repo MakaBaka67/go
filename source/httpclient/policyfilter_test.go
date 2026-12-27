@@ -1,7 +1,9 @@
 package httpclient
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -20,6 +22,51 @@ func TestFailedStatus(t *testing.T) {
 		if got := failedStatus(code); got != want {
 			t.Errorf("failedStatus(%d) = %t; want %t", code, got, want)
 		}
+	}
+}
+
+func TestWithContextErrorReturnsAnyOtherErrorUnchanged(t *testing.T) {
+	t.Parallel()
+
+	userLeft := errors.New("user left")
+
+	plain, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	caused, cancelCause := context.WithCancelCause(t.Context())
+	cancelCause(userLeft)
+
+	refusal := resilience.NewRefusal("api", resilience.ReasonTimeout)
+
+	attemptEnded, endAttempt := context.WithCancelCause(t.Context())
+	endAttempt(&attemptEnd{cause: refusal})
+
+	for name, tc := range map[string]struct {
+		ctx context.Context
+		err error
+	}{
+		"ended by the retry policy":   {attemptEnded, context.Cause(attemptEnded)},
+		"live context":                {t.Context(), userLeft},
+		"cancelled without a cause":   {plain, context.Canceled},
+		"unrelated to the cause":      {caused, errors.New("reset")},
+		"already the context's error": {caused, context.Canceled},
+	} {
+		if got := withContextError(tc.ctx, tc.err); got != tc.err {
+			t.Errorf("%s: withContextError = %v; want %v itself", name, got, tc.err)
+		}
+	}
+}
+
+func TestWithContextErrorIgnoresAnAttemptEndInsideAnotherCause(t *testing.T) {
+	t.Parallel()
+
+	sibling := fmt.Errorf("sibling: %w", &attemptEnd{cause: errors.New("timed out")})
+
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(sibling)
+
+	if got := withContextError(ctx, sibling); !errors.Is(got, context.Canceled) || !errors.Is(got, sibling) {
+		t.Errorf("withContextError = %v; want one matching context.Canceled and %v", got, sibling)
 	}
 }
 
@@ -145,17 +192,18 @@ func TestAttemptRequest(t *testing.T) {
 	}
 }
 
-func TestDiscard(t *testing.T) {
+func TestDiscardClosesTheBodyUnread(t *testing.T) {
 	t.Parallel()
 
 	discard(nil)
 	discard(&http.Response{})
 
-	body := &closeErrBody{Reader: strings.NewReader(strings.Repeat("x", 10<<10))}
+	content := strings.NewReader("busy")
+	body := &closeErrBody{Reader: content}
 	discard(&http.Response{Body: body})
 
-	if body.calls != 1 {
-		t.Errorf("closed %d times; want 1", body.calls)
+	if body.calls != 1 || content.Len() != 4 {
+		t.Errorf("closed %d times with %d bytes unread; want 1 with 4", body.calls, content.Len())
 	}
 }
 

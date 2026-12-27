@@ -3,6 +3,7 @@ package httpclient
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -11,10 +12,6 @@ import (
 
 	"go.vipengele.org/resilience"
 )
-
-// drainLimit bounds how much of a discarded response body is read before it is closed, so a
-// connection with a short remainder is reused and one with a long remainder is not held up.
-const drainLimit = 4 << 10
 
 // failedStatus reports whether a response status marks a failed attempt: any 5xx, 408 Request
 // Timeout and 429 Too Many Requests.
@@ -40,6 +37,33 @@ func filterName(policyName, kind string) string {
 // the Transport contract forbids and a Filter must not dereference.
 func errNilResponse() error {
 	return errors.New("httpclient: transport returned a nil response and a nil error")
+}
+
+// endedByCaller reports whether err, the error of a send under ctx, reports the cause the caller
+// ended ctx with. It is false for every err once a retry Filter's policy ended ctx, so that a breaker
+// judges err by itself. Only the cause of ctx tells the two apart: err can carry the refusal of
+// another request.
+func endedByCaller(ctx context.Context, err error) bool {
+	if ctx.Err() == nil || !errors.Is(err, context.Cause(ctx)) {
+		return false
+	}
+
+	_, ended := context.Cause(ctx).(*attemptEnd)
+
+	return !ended
+}
+
+// withContextError returns err, the error of a send under ctx, wrapped so that it also matches
+// ctx.Err() when the caller ended ctx with the cause err reports (endedByCaller): net/http fails such
+// a send with the cause alone, and a circuit breaker leaves a caller's cancellation uncounted only by
+// ctx.Err(). Any other err is returned unchanged, and so is one that already matches ctx.Err(), such
+// as an Engine's error whose cause redactSendError replaced.
+func withContextError(ctx context.Context, err error) error {
+	if errors.Is(err, ctx.Err()) || !endedByCaller(ctx, err) {
+		return err
+	}
+
+	return fmt.Errorf("%w: %w", ctx.Err(), err)
 }
 
 func attemptsKey() Key[int] {
@@ -170,6 +194,34 @@ func (c *closeNotifier) Close() error {
 	return err
 }
 
+// An errorReader is a reader whose every Read fails with err.
+type errorReader struct {
+	err error
+}
+
+func (r errorReader) Read([]byte) (int, error) { return 0, r.err }
+
+// peekBody reads up to limit bytes of body and returns them with a body that yields them again in
+// front of the rest. When reading fails it returns the bytes read before the error, and the body
+// yields the same error after them. The returned body closes body and keeps the Write and
+// CloseWrite methods it implements. A limit of 0 or less reads nothing.
+func peekBody(body io.ReadCloser, limit int64) ([]byte, io.ReadCloser, error) {
+	head, err := io.ReadAll(io.LimitReader(body, limit))
+
+	var rest io.Reader = body
+	if err != nil {
+		rest = errorReader{err: err}
+	}
+
+	// The body holds its own copy of the bytes, so a caller changing head leaves it whole.
+	joined := struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(strings.NewReader(string(head)), rest), body}
+
+	return head, withWriteSide(joined, body), err
+}
+
 // attemptRequest returns a clone of req for attempt n, counted from 1, under ctx extended with the
 // attempt. The first attempt keeps req's body; a later one gets a fresh body from GetBody, which
 // is an error when GetBody fails. req is left unchanged.
@@ -188,13 +240,14 @@ func attemptRequest(ctx context.Context, req *http.Request, n int) (*http.Reques
 	return clone, nil
 }
 
-// discard reads a bounded part of resp's body and closes it, so the connection can be reused. It
-// does nothing for a nil resp or one without a body.
+// discard closes resp's body without reading it, since a read blocks on a peer that stalls and may
+// have no deadline to end it. It does nothing for a nil resp or one without a body. To reuse an
+// HTTP/1 connection, net/http reads a short remainder itself after the close, in the background and
+// for a bounded time.
 func discard(resp *http.Response) {
 	if resp == nil || resp.Body == nil {
 		return
 	}
 
-	_, _ = io.CopyN(io.Discard, resp.Body, drainLimit)
 	_ = resp.Body.Close()
 }

@@ -386,6 +386,87 @@ func TestClientEngineAppliesTheClientJar(t *testing.T) {
 	}
 }
 
+func TestNewEngineWithRedirectsFollowsTheRule(t *testing.T) {
+	t.Parallel()
+
+	mux := http.NewServeMux()
+	mux.Handle("/", http.RedirectHandler("/target", http.StatusFound))
+	mux.HandleFunc("/target", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "target")
+	})
+
+	server := newServer(t, mux)
+
+	ruleErr := errors.New("refused by the rule")
+
+	for name, verdict := range map[string]error{
+		"follow":   nil,
+		"error":    ruleErr,
+		"unfollow": http.ErrUseLastResponse,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var checked atomic.Int32
+
+			engine := NewEngineWithRedirects(func(*http.Request, []*http.Request) error {
+				checked.Add(1)
+
+				return verdict
+			})
+			t.Cleanup(engine.CloseIdleConnections)
+
+			resp, err := engine.RoundTrip(newRequest(t.Context(), t, server.URL+"/"))
+
+			if n := checked.Load(); n != 1 {
+				t.Errorf("the rule ran %d times, want 1", n)
+			}
+
+			if errors.Is(verdict, ruleErr) {
+				var urlErr *url.Error
+				if !errors.Is(err, ruleErr) || !errors.As(err, &urlErr) {
+					t.Errorf("err = %v, want the rule's error in a *url.Error", err)
+				}
+
+				if resp != nil {
+					_ = resp.Body.Close()
+
+					t.Error("a response came back with the failure")
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			readAndClose(t, resp)
+
+			want := http.StatusOK
+			if verdict != nil {
+				want = http.StatusFound
+			}
+
+			if resp.StatusCode != want {
+				t.Errorf("status = %d, want %d", resp.StatusCode, want)
+			}
+		})
+	}
+}
+
+func TestNewEngineWithRedirectsPanicsOnANilRule(t *testing.T) {
+	t.Parallel()
+
+	defer func() {
+		if recover() == nil {
+			t.Error("NewEngineWithRedirects(nil) did not panic")
+		}
+	}()
+
+	NewEngineWithRedirects(nil)
+}
+
 func TestNewClientEnginePanicsOnANilClient(t *testing.T) {
 	t.Parallel()
 
@@ -454,7 +535,7 @@ func TestRedactSendErrorKeepsTheURLAndTheCause(t *testing.T) {
 	const target = "http://user@example.test/p?q=1#f"
 
 	cause := errors.New("cause")
-	err := redactSendError(&url.Error{Op: "Get", URL: target, Err: cause})
+	err := redactSendError(t.Context(), &url.Error{Op: "Get", URL: target, Err: cause})
 
 	var urlErr *url.Error
 	if !errors.As(err, &urlErr) || urlErr.URL != target {
@@ -725,7 +806,7 @@ func TestRedactSendErrorKeepsTheTimeoutOfAReplacedCause(t *testing.T) {
 	const secret = "secret-timeout-goaway-marker"
 
 	cause := &timeoutCause{text: "http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=" + secret}
-	err := redactSendError(&url.Error{Op: "Get", URL: "https://example.test/", Err: cause})
+	err := redactSendError(t.Context(), &url.Error{Op: "Get", URL: "https://example.test/", Err: cause})
 
 	if strings.Contains(err.Error(), secret) {
 		t.Errorf("err = %q, carries the GOAWAY debug data", err)
@@ -745,7 +826,7 @@ func TestRedactSendErrorKeepsTheCancellationOfAReplacedCause(t *testing.T) {
 	t.Parallel()
 
 	cause := fmt.Errorf("http2: server sent GOAWAY and closed the connection; debug=secret: %w", context.Canceled)
-	err := redactSendError(&url.Error{Op: "Get", URL: "https://example.test/", Err: cause})
+	err := redactSendError(t.Context(), &url.Error{Op: "Get", URL: "https://example.test/", Err: cause})
 
 	if strings.Contains(err.Error(), "secret") {
 		t.Errorf("err = %q, carries the GOAWAY debug data", err)
@@ -758,6 +839,91 @@ func TestRedactSendErrorKeepsTheCancellationOfAReplacedCause(t *testing.T) {
 	var urlErr *url.Error
 	if !errors.As(err, &urlErr) || urlErr.Timeout() {
 		t.Errorf("err = %v, want a *url.Error reporting no timeout", err)
+	}
+}
+
+// checkRedactedChain fails the test when the text of err, or of an error in its chain, contains
+// marker.
+func checkRedactedChain(t *testing.T, err error, marker string) {
+	t.Helper()
+
+	if strings.Contains(err.Error(), marker) {
+		t.Errorf("%T in the chain reads %q, which carries the replaced text", err, err)
+	}
+
+	switch e := err.(type) {
+	case interface{ Unwrap() error }:
+		if inner := e.Unwrap(); inner != nil {
+			checkRedactedChain(t, inner, marker)
+		}
+	case interface{ Unwrap() []error }:
+		for _, inner := range e.Unwrap() {
+			checkRedactedChain(t, inner, marker)
+		}
+	}
+}
+
+// Only a cause its caller ended the context with makes a replaced error a cancellation: a server's
+// GOAWAY and an attempt the retry policy ended stay failures.
+func TestRedactSendErrorMatchesTheContextErrorOnlyForTheCallersCause(t *testing.T) {
+	t.Parallel()
+
+	const marker = "secret-cause-marker"
+
+	text := "http2: server sent GOAWAY and closed the connection; debug=" + marker
+	plain := errors.New(text)
+	timedOut := &timeoutCause{text: text}
+	ended := &attemptEnd{cause: plain}
+
+	for name, tc := range map[string]struct {
+		cancelled error
+		cause     error
+		canceled  bool
+		deadline  bool
+	}{
+		"live context":                  {cause: plain},
+		"the caller's cause":            {cancelled: plain, cause: plain, canceled: true},
+		"the caller's cause, a timeout": {cancelled: timedOut, cause: timedOut, canceled: true, deadline: true},
+		"another error than the cause":  {cancelled: errors.New("user left"), cause: plain},
+		"an attempt the policy ended":   {cancelled: ended, cause: ended},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+
+			if tc.cancelled != nil {
+				cancel(tc.cancelled)
+			}
+
+			err := redactSendError(ctx, &url.Error{Op: "Get", URL: "https://example.test/", Err: tc.cause})
+
+			for stage, err := range map[string]error{"redacted": err, "redacted again": loggedError(err)} {
+				checkRedactedChain(t, err, marker)
+
+				if !strings.HasSuffix(err.Error(), goAwayText) {
+					t.Errorf("%s: err = %q; want it to end with %q", stage, err, goAwayText)
+				}
+
+				if got := errors.Is(err, context.Canceled); got != tc.canceled {
+					t.Errorf("%s: matches context.Canceled = %t; want %t", stage, got, tc.canceled)
+				}
+
+				if got := errors.Is(err, context.DeadlineExceeded); got != tc.deadline {
+					t.Errorf("%s: matches context.DeadlineExceeded = %t; want %t", stage, got, tc.deadline)
+				}
+
+				var urlErr *url.Error
+				if !errors.As(err, &urlErr) || urlErr.Timeout() != tc.deadline {
+					t.Errorf("%s: err = %v; want a *url.Error with Timeout() %t", stage, err, tc.deadline)
+				}
+
+				if errors.Is(err, tc.cause) {
+					t.Errorf("%s: the chain keeps the replaced cause", stage)
+				}
+			}
+		})
 	}
 }
 
@@ -774,29 +940,39 @@ func TestEngineErrorCarriesNoProxyReasonPhrase(t *testing.T) {
 
 	const secret = "SECRET-PROXY-REASON-MARKER"
 
-	addr := serveRawResponse(t, "HTTP/1.1 407 Denied "+secret+"\r\nContent-Length: 0\r\n\r\n")
-
-	transport := defaultTransport()
-	transport.Proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: addr})
-	t.Cleanup(transport.CloseIdleConnections)
-
-	resp, err := newEngine(transport, RedirectPolicy{}).RoundTrip(newRequest(t.Context(), t, "https://origin.example/x"))
-	if resp != nil {
-		_ = resp.Body.Close()
-
-		t.Error("a response came back with the failure")
+	engines := map[string]*Engine{
+		"NewEngine":              NewEngine(RedirectPolicy{}),
+		"NewEngineWithRedirects": NewEngineWithRedirects(RedirectPolicy{}.CheckRedirect),
 	}
 
-	if err == nil {
-		t.Fatal("the request through a proxy refusing CONNECT succeeded")
-	}
+	for name, engine := range engines {
+		transport, ok := engine.client.Transport.(*http.Transport)
+		if !ok {
+			t.Fatalf("%s: transport is a %T", name, engine.client.Transport)
+		}
 
-	if strings.Contains(err.Error(), secret) {
-		t.Errorf("err = %q, carries the proxy's reason phrase", err)
-	}
+		transport.Proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: serveRawResponse(t,
+			"HTTP/1.1 407 Denied "+secret+"\r\nContent-Length: 0\r\n\r\n")})
+		t.Cleanup(transport.CloseIdleConnections)
 
-	if !strings.Contains(err.Error(), "the proxy refused CONNECT with status 407") {
-		t.Errorf("err = %q, want it to name the proxy's status", err)
+		resp, err := engine.RoundTrip(newRequest(t.Context(), t, "https://origin.example/x"))
+		if resp != nil {
+			_ = resp.Body.Close()
+
+			t.Errorf("%s: a response came back with the failure", name)
+		}
+
+		if err == nil {
+			t.Fatalf("%s: the request through a proxy refusing CONNECT succeeded", name)
+		}
+
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("%s: err = %q, carries the proxy's reason phrase", name, err)
+		}
+
+		if !strings.Contains(err.Error(), "the proxy refused CONNECT with status 407") {
+			t.Errorf("%s: err = %q, want it to name the proxy's status", name, err)
+		}
 	}
 }
 

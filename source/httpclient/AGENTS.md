@@ -52,10 +52,11 @@ go mod tidy
   `ClientCredentials` token request goes through its own `Transport`, logged only when that is a
   `Client` (`WithClientCredentialsTransport`).
 - `Engine` sends `req.Clone(...)` through an `*http.Client`, so the client's `CheckRedirect`, `Jar`
-  and `Timeout` apply beneath every Filter. `NewEngine` builds its own `http.Transport` with
+  and `Timeout` apply beneath every Filter. `NewEngineWithRedirects` is the default Engine under the
+  caller's `CheckRedirect`, which replaces `RedirectPolicy` whole (a nil one panics). `NewEngine` builds its own `http.Transport` with
   `http.DefaultTransport`'s settings rather than cloning the global, which any package can replace.
 - `RedirectPolicy.CheckRedirect` gets `via` with the original request at `via[0]`, so
-  `MaxRedirects` is exceeded when `len(via) > MaxRedirects`. It compares a redirect's host and
+  `MaxRedirects` is exceeded when `len(via) > MaxRedirects`, a `*RedirectLimitError`. It compares a redirect's host and
   authority with the original request, and its scheme with the previous hop: an https hop to a
   non-https URL is refused unless `AllowInsecureDowngrade`, whether or not `AllowOtherHosts` is
   set. Hostnames fold case only when both are ASCII; an IPv6 zone compares exactly. A redirect is
@@ -106,15 +107,15 @@ go mod tidy
   `invalid empty Content-Length`, `multiple Content-Length headers`), a Transfer-Encoding (`unsupported transfer encoding`,
   `too many transfer encodings`) or an HTTP/2 GOAWAY's debug data
   (`server sent GOAWAY and closed the connection`) are replaced. A replacement keeps the cause's
-  `Timeout()` and its match of `context.DeadlineExceeded` or `context.Canceled` (an unexported
-  error type; `http.Client.Do` gives a request its `Timeout` ends both), so `url.Error.Timeout()`
-  and `errors.Is` still answer. The default Engine's transport
+  `Timeout()` and its matches of `context.DeadlineExceeded` and `context.Canceled` (an unexported
+  error type; `http.Client.Do` gives a request its `Timeout` ends the first two), so
+  `url.Error.Timeout()` and `errors.Is` still answer. The default Engine's transport
   answers a CONNECT the proxy refuses with an error naming only the status
   (`OnProxyConnectResponse`), since net/http reports the proxy's reason phrase as the error text;
   a `NewClientEngine` client's Transport reports it unless its own `OnProxyConnectResponse` fails
   the CONNECT first.
   The redaction covers only the
-  error `RoundTrip` returns, and the owning terminals (`Text`, `Do`, `JSON`) and a status error's
+  error `RoundTrip` returns, and the owning terminals (`Text`, `Do`, `JSON`), `RetryOutcome.Body` and a status error's
   `BodyErr` redact the error of reading the body the same way (net/http's malformed trailer error,
   which quotes the line over HTTP/1 and the field name over HTTP/2 (`invalid header field
   name`/`value`, `invalid pseudo-header`), and the GOAWAY error become fixed errors). The text is
@@ -149,7 +150,32 @@ go mod tidy
   `Retry-After` (seconds or a date) exceeds the 30 s ceiling. It returns the last response when
   the attempts run out and records `Attempts`; the breaker records `CircuitState`. A request
   whose `Trailer` field is non-nil is sent once, its one attempt sharing the caller's map: the body
-  writes the trailer values to it at EOF, while a further attempt's `Clone` would iterate it.
+  writes the trailer values to it at EOF, while a further attempt's `Clone` would iterate it. A
+  refused redirect (`RedirectHostError`, `RedirectSchemeError`, `RedirectBodyError`,
+  `RedirectLimitError`) is never retried. `WithRetryClassifier` decides per attempt in place of the
+  status, method and `Retry-After` rules, but cannot override those refusals, policy and config
+  errors, an ended context, replayability, trailers or the attempt limit. It runs inside the attempt
+  under the policy's context, and settles, with the Filter's rules, one
+  verdict per attempt (`retryVerdict`). The call keeps it, not the attempt's error, which a policy can
+  replace, and `attempt` sends nothing against it whichever policy asks for another.
+  `RetryOutcome.Body` returns nothing for a 101, whose upgraded connection no context interrupts:
+  the classifier decides on it by status and headers.
+  An answer it retries is a failure to a breaker composed into the retry policy; a
+  `CircuitBreakerFilter` beneath judges the response by itself, without the decision. A response
+  the Filter does not return is closed unread (`discard`), never drained: a read can block on a
+  stalled peer with no deadline to end it, and net/http reads a short remainder in the background
+  after the close, so an HTTP/1 connection is still reused, though a retry sent with no wait can
+  start before the connection is back in the pool.
+- A circuit breaker leaves a caller's cancellation uncounted only when the error matches
+  `ctx.Err()`, and net/http fails a send whose context has a cause with the cause alone. So the
+  breaker Filter and the retry attempt pass a send's error through `withContextError`, which adds
+  `ctx.Err()` to it. A cause the Engine replaces (`fixedCause`) is gone from the chain by then, so
+  `redactSendError` makes the replacement match `ctx.Err()` itself, by the same test
+  (`endedByCaller`). Neither does so when the context's cause is an `*attemptEnd`: the retry attempt cancels
+  its context with one when its own policy, such as a composed timeout, ended the attempt, and a
+  breaker beneath judges that error by itself. The error cannot tell the two apart, since a caller's
+  cancellation can carry a sibling request's timeout refusal. The attempt returns the plain cause, so
+  an `*attemptEnd` never leaves the retry Filter.
 - The timeout and bulkhead Filters use `Deadline` and `Acquire` rather than `Do`, because `Do`
   ends the context or frees the place when the call returns, with the body still unread. The
   deadline and the place are released when the response body is closed, or at once on an error or

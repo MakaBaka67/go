@@ -16,12 +16,13 @@ import (
 // Timeout apply beneath every Filter.
 //
 // An Engine is a whole client exchange, not a single hop. Installed as the Transport of another
-// http.Client, it follows redirects under its own policy, and the outer client's CheckRedirect
-// never sees them. A caller who wants the outer client to decide uses NewClientEngine with a client
-// whose CheckRedirect returns http.ErrUseLastResponse: the Engine then returns the 3xx response
-// itself, and the outer client follows it under its own CheckRedirect. That CheckRedirect closes
-// the request body, because net/http builds the replay body of a 307 or 308 before it calls
-// CheckRedirect and returns the last response without closing that body:
+// http.Client, it follows redirects under its own rule, and the outer client's CheckRedirect
+// never sees them. A caller who wants the outer client to decide uses NewEngineWithRedirects, or
+// NewClientEngine with a client, with a CheckRedirect that returns http.ErrUseLastResponse: the
+// Engine then returns the 3xx response itself, and the outer client follows it under its own
+// CheckRedirect. The CheckRedirect that returns http.ErrUseLastResponse closes the request body,
+// because net/http builds the replay body of a 307 or 308 before it calls CheckRedirect and returns
+// the last response without closing that body:
 //
 //	func(req *http.Request, _ []*http.Request) error {
 //		if req.Body != nil {
@@ -64,6 +65,47 @@ type Engine struct {
 // http.DefaultTransport.
 func NewEngine(policy RedirectPolicy) *Engine {
 	return newEngine(defaultTransport(), policy)
+}
+
+// NewEngineWithRedirects returns the Engine NewEngine returns, with its transport, limits and proxy
+// redaction, that follows redirects as check decides. check has the signature and the meaning of
+// http.Client's CheckRedirect field, and is called concurrently when requests are sent
+// concurrently.
+//
+// check replaces RedirectPolicy whole: the removal of credential headers and of the Referer, the
+// emptying of Host, the refusals of another host, of a downgrade from https and of a replayed body,
+// trailers included, and the limit on the number of redirects. net/http sets no limit of its own
+// under a CheckRedirect. It forwards credential headers, such as Authorization and Cookie, to a
+// subdomain, to another port and from https to http on the same hostname, and X-Amz-Security-Token
+// to every host. A rule that does not end by calling RedirectPolicy.CheckRedirect takes all of that
+// on itself. This one follows redirects within the original request's scheme and host, and leaves
+// the rest of the decision to the policy:
+//
+//	func(req *http.Request, via []*http.Request) error {
+//		if from := via[0].URL; req.URL.Scheme != from.Scheme || req.URL.Host != from.Host {
+//			if req.Body != nil {
+//				_ = req.Body.Close()
+//			}
+//
+//			return http.ErrUseLastResponse
+//		}
+//
+//		return httpclient.RedirectPolicy{}.CheckRedirect(req, via)
+//	}
+//
+// http.ErrUseLastResponse returns the 3xx response unfollowed. A rule that returns it closes
+// req.Body first when there is one, as the Engine type describes. Any other error fails the request,
+// wrapped in a *url.Error. The retry Filter knows only RedirectPolicy's errors as refusals of a
+// redirect, so it may send again, by its usual rules, a request an error of check's own failed.
+//
+// NewEngineWithRedirects panics when check is nil: net/http would apply its own rule, which
+// forwards credentials more widely than RedirectPolicy does.
+func NewEngineWithRedirects(check func(req *http.Request, via []*http.Request) error) *Engine {
+	if check == nil {
+		panic("httpclient: NewEngineWithRedirects called with a nil check")
+	}
+
+	return NewClientEngine(&http.Client{Transport: defaultTransport(), CheckRedirect: check})
 }
 
 // NewClientEngine returns an Engine that sends each request through client.Do. The behaviour is
@@ -144,7 +186,7 @@ func (e *Engine) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		// http.Client.Do returns the last response, its body already closed, when CheckRedirect
 		// refuses a redirect. A Transport returns no response with an error.
-		return nil, redactSendError(err)
+		return nil, redactSendError(ctx, err)
 	}
 
 	return resp, nil
@@ -169,10 +211,18 @@ func (e *Engine) CloseIdleConnections() {
 // redactSendError replaces the cause of the *url.Error in err's chain with the one fixedCause
 // gives, when its text quotes what a header, a trailer, a status line or a GOAWAY held, any of which
 // can hold a credential. The *url.Error otherwise keeps its cause, which errors.As still finds.
-func redactSendError(err error) error {
+//
+// ctx is the context of the send err failed. The replacement of a cause the caller ended ctx with also
+// matches ctx.Err(): the cause leaves the chain here, and with it all that tells a circuit breaker
+// above the caller's cancellation from a failure of the host.
+func redactSendError(ctx context.Context, err error) error {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
 		if fixed := fixedCause(urlErr.Err); fixed != nil {
+			if endedByCaller(ctx, urlErr.Err) {
+				fixed.sentinel = errors.Join(fixed.sentinel, ctx.Err())
+			}
+
 			urlErr.Err = fixed
 		}
 	}
@@ -186,10 +236,10 @@ func redactSendError(err error) error {
 // malformed line over HTTP/1, an invalid field name or value or an invalid pseudo-header over
 // HTTP/2), an unparsable status line, an unparsable or repeated Content-Length, an unsupported or
 // repeated Transfer-Encoding or an HTTP/2 GOAWAY: its text quotes the header, the line or the
-// GOAWAY's debug data. A replacement keeps the cause's Timeout() and its match of
-// context.DeadlineExceeded or context.Canceled, which http.Client.Do gives the error of a request
+// GOAWAY's debug data. A replacement keeps the cause's Timeout() and its matches of
+// context.DeadlineExceeded and context.Canceled, which http.Client.Do gives the error of a request
 // its Timeout ends.
-func fixedCause(cause error) error {
+func fixedCause(cause error) *redactedError {
 	if cause == nil {
 		return nil
 	}
@@ -230,11 +280,10 @@ func fixedCause(cause error) error {
 
 // replaceCause returns an error with the text fixed in place of cause. http.Client.Do wraps the
 // error of a request its Timeout ends in one that keeps the text, reports Timeout() true and
-// matches context.DeadlineExceeded, so a replacement of a cause that matches
-// context.DeadlineExceeded or context.Canceled, or reports Timeout() true, is a *redactedError
-// that keeps both; a replacement by errors.New would leave url.Error.Timeout() and errors.Is
-// false.
-func replaceCause(cause error, fixed string) error {
+// matches context.DeadlineExceeded, so the replacement keeps cause's Timeout() and its matches of
+// context.DeadlineExceeded and context.Canceled; without them url.Error.Timeout() and errors.Is
+// answer false. It keeps both matches when cause has both, as a replacement replaced again can.
+func replaceCause(cause error, fixed string) *redactedError {
 	replaced := &redactedError{text: fixed}
 
 	var timeout interface{ Timeout() bool }
@@ -244,21 +293,15 @@ func replaceCause(cause error, fixed string) error {
 
 	for _, sentinel := range []error{context.DeadlineExceeded, context.Canceled} {
 		if errors.Is(cause, sentinel) {
-			replaced.sentinel = sentinel
-
-			break
+			replaced.sentinel = errors.Join(replaced.sentinel, sentinel)
 		}
-	}
-
-	if !replaced.timeout && replaced.sentinel == nil {
-		return errors.New(fixed)
 	}
 
 	return replaced
 }
 
-// A redactedError is a fixed error text in place of a cause that reports a timeout or matches a
-// context error. It reports the cause's Timeout() and unwraps to the context error it matches.
+// A redactedError is a fixed error text in place of a cause that can quote what it must not. It
+// reports the cause's Timeout() and unwraps to the context errors it matches, never to the cause.
 type redactedError struct {
 	text     string
 	timeout  bool
@@ -270,8 +313,9 @@ func (e *redactedError) Error() string { return e.text }
 // Timeout reports whether the replaced cause reported a timeout.
 func (e *redactedError) Timeout() bool { return e.timeout }
 
-// Unwrap returns context.DeadlineExceeded or context.Canceled when the replaced cause matched it,
-// and nil otherwise.
+// Unwrap returns an error matching each of context.DeadlineExceeded and context.Canceled that the
+// replaced cause matched, and the error of the send's context when the caller ended it with that
+// cause. It returns nil when there is none.
 func (e *redactedError) Unwrap() error { return e.sentinel }
 
 // quotesConnectionHeader reports whether text is that of the error net/http's HTTP/2 transport
