@@ -308,11 +308,12 @@ golangci-lint run
 - `extract_zip.go` — the zip extractor and its entry policy (`zipEntryCheck`).
 - `target.go` — `Config.Target` (the executable with symlinks resolved, absolute), `Config.CheckWritable`
   (create and remove a temp file in the target's directory), `fsSteps` (the unexported filesystem
-  seam: createTemp, remove, chmod, rename, evalSymlinks, stat, abs, run), `defaultSteps` and `fsError`,
+  seam: createTemp, remove, lstat, ownerIDs, geteuid, chown, chmod, rename, evalSymlinks, stat,
+  abs, run), `defaultSteps` and `fsError`,
   which maps a permission failure and a read-only file system (EROFS), each with its own hint, to
   `*PermissionError`.
 - `install.go` — `Config.Install`, `Installed` (`Path`, `Backup`, `Discard`, `Rollback`),
-  `checkBackupGuard` (shared by `Apply` and `Install`) and `backupLocked`. `install_windows_test.go` replaces a running executable on Windows.
+  `takeAttributes`, `checkBackupGuard` (shared by `Apply` and `Install`) and `backupLocked`. `install_windows_test.go` replaces a running executable on Windows.
 - `release.go` — `Config.CheckRelease`: refuses a development build with a `*DevBuildError`.
 - `preflight.go` — `Preflight` (a tool's hook over a `StagedBinary`; an error vetoes the install),
   `StagedBinary` and `Config.CheckStaged(ctx, s, sel)`: runs the staged binary with `version --json`
@@ -320,7 +321,7 @@ golangci-lint run
   runs each `Config.Preflight` hook in order. `Config.PreflightTimeout` (default 10s, not negative)
   kills the run. The binary's standard output is capped at 64 KiB. Every refusal is a
   `*PreflightError`; a done `ctx` returns its own error. It closes the staged file's write
-  descriptor (a file open for writing cannot be run) and neither keeps nor discards the `*Staged`.
+  descriptor (a file open for writing cannot be run; `Staged.pinFile`) and neither keeps nor discards the `*Staged`.
 - `apply.go` — `Config.Apply(ctx, sel, opts...)`, eleven steps stopping at the first error: 1
   CheckManaged, 2 CheckWritable, 3 CheckDowngrade of `sel.Tag` (skipped, with its State read, by
   `AllowDowngrade()`), 4 the `BackupGuard` (`ErrBackupInUse` when in use, its error wrapped when it
@@ -456,9 +457,15 @@ golangci-lint run
 ## Install contract
 
 - `Install` order (ADR-0022): reject a nil `*Staged`; `resolve` the `Config`; resolve the target
-  (`Executable`, `filepath.EvalSymlinks`, `filepath.Abs`); stat it for its mode; check the staged
-  file's directory is the target's; `Keep` the staged file; chmod it by path to the target's
-  `Mode().Perm()` (setuid, setgid and sticky are dropped); ask `Config.BackupGuard`, when set, and
+  (`Executable`, `filepath.EvalSymlinks`, `filepath.Abs`); stat it for its owner, group and mode; check the staged
+  file's directory is the target's; `Staged.pinFile` closes the staged file for
+  writing (`CheckStaged` may have done so) and keeps a read-only handle to it, so no other file gets
+  its inode number; `takeAttributes` refuses another file at the staged path (another account may
+  write to the directory) and through that handle gives the staged file the target's gid,
+  its `Mode().Perm()` (setuid, setgid and sticky are dropped) and then its uid, the ids on Unix only
+  and where they differ. As root a refusal fails the install, but for EINVAL, an id the user namespace
+  does not map; any other user tries the group alone and a failure is ignored. A group not kept
+  leaves the file's own group the bits of everybody else; `Keep` it; ask `Config.BackupGuard`, when set, and
   refuse with `ErrBackupInUse` when it reports the backup in use (a failing guard refuses with its
   error wrapped); rename the target to `<target>.old`; rename the staged file to the target.
   Nothing at the target or its backup changes before the first rename. The public `Install` asks
