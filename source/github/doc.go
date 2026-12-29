@@ -1,8 +1,18 @@
 // Package github is a client for GitHub's REST and GraphQL APIs, built on
-// go.vipengele.org/httpclient. It reads from both.
+// go.vipengele.org/httpclient.
 //
 // The client comes as two types: ReadClient has no method that writes, and
 // Client has the writes. A request GitHub refuses is returned as a typed error.
+//
+// Both types read pull requests with their files, reviews, review comments and review threads; issues
+// with their comments, events and links; labels; commit statuses, check runs and workflow runs; an
+// account's permission; the signed-in user; and one file's contents.
+//
+// No type says whether the viewer wrote something. GitHub's viewer is the person under a person's
+// token and the App under an App's, so the same answer would mean a different author for each. An
+// Actor gives the author's database id, login and kind, and the caller decides
+// whom to trust, comparing ids: GitHub can spell one account's login differently
+// between reads.
 //
 // A client authenticates with a Token or with an app Installation. Either
 // credential is sent to the origin of the API URL, its scheme, host and port,
@@ -14,16 +24,24 @@
 //
 // A list or a paged query is read to its end or fails: with a *PageLimitError
 // past its page limit, with an *IncompleteListError when a list does not hold
-// as many items as its total_count says. A list that changes between two pages
-// can miss or repeat an item, which only a total_count can reveal. A GraphQL
-// answer with partial data is a *GraphQLError.
+// as many items as its total_count says, or when its pages differ in a field
+// that describes the whole list. A list that may be cut at the most entries
+// GitHub covers in it is an *IncompleteListError too, whose Limit gives that
+// number: the files of a pull request, the check runs of a commit and the
+// workflow runs of a commit have such a limit. A list that changes
+// between two pages can miss or repeat an item, which only a total_count can
+// reveal. A GraphQL answer with partial data is a *GraphQLError.
 //
 // Query takes the name of a query and the text after the name. The library
 // writes the query keyword and asks for the operation of that name, so a
 // mutation in the text never runs.
 //
 // WithCache takes one cache per credential: an entry is per URL and holds what
-// the token could see. A 304 spares rate limit quota only when the client is
+// the token could see. FileContent is never cached, since what its URL answers
+// depends on the Accept header. The page of a list that names no next page is
+// never cached either, since the list can grow while that page stays the same,
+// nor is the page at MaxPages, since the list can shrink to end there while that
+// page stays the same. A 304 spares rate limit quota only when the client is
 // authenticated.
 //
 // A rate-limited call waits for the time Retry-After gives when the answer
