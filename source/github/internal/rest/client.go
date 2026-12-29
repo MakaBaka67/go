@@ -1,5 +1,7 @@
-// Package rest sends requests to GitHub's REST and GraphQL APIs: it sets the headers GitHub asks for, waits out
-// rate limits, sends again what may be sent again, and returns a refusal as a typed error (ADR-0101).
+// Package rest sends requests to GitHub's REST and GraphQL APIs, asks for its web pages and downloads
+// files.
+// For the APIs it sets the headers GitHub asks for, waits out rate limits, sends again what may be
+// sent again, and returns a refusal as a typed error (ADR-0101).
 //
 // Every request of the module is sent here.
 package rest
@@ -38,6 +40,8 @@ const (
 type Client struct {
 	http             *httpclient.Client
 	apiURL           string
+	web              *web
+	downloads        *httpclient.Client
 	authenticated    bool
 	clock            clock.Clock
 	rateLimitCeiling time.Duration
@@ -97,6 +101,7 @@ func resolve(opts []Option) options {
 	}
 
 	o.apiURL = strings.TrimRight(o.apiURL, "/")
+	o.webURL = strings.TrimRight(o.webURL, "/")
 
 	return o
 }
@@ -128,6 +133,8 @@ func New(userAgent string, credentials httpclient.Filter, opts ...Option) (*Clie
 	case o.apiURL == "":
 		// httpclient takes an empty base URL as none, and then sends a request to any origin.
 		return nil, errors.New("github: the API URL names no origin")
+	case o.webURL == "":
+		return nil, errors.New("github: the web URL names no origin")
 	case o.maxResponseBytes <= 0:
 		return nil, fmt.Errorf("github: the response cap of %d bytes is not positive", o.maxResponseBytes)
 	case credentials != nil && unencrypted(o.apiURL):
@@ -185,6 +192,15 @@ func New(userAgent string, credentials httpclient.Filter, opts ...Option) (*Clie
 		return nil, fmt.Errorf("github: %w", err)
 	}
 
+	web, webErr := newWeb(userAgent, o, timeout)
+	downloads, downloadsErr := newDownloads(userAgent, o.httpClient, retry)
+
+	if err := errors.Join(webErr, downloadsErr); err != nil {
+		return nil, fmt.Errorf("github: %w", err)
+	}
+
+	c.web, c.downloads = web, downloads
+
 	return c, nil
 }
 
@@ -230,6 +246,7 @@ func (c *Client) send(ctx context.Context, r Request, reads bool) (*Response, er
 		method:             r.Method,
 		path:               requestPath(c.apiURL, r.Path),
 		reads:              reads,
+		authenticated:      c.authenticated,
 		handlesNotModified: r.HandlesNotModified,
 		graphQL:            r.graphQL,
 		paginated:          r.paginated,

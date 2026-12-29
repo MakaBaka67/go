@@ -1,6 +1,7 @@
 # github
 
-`go.vipengele.org/github`: a client for GitHub's REST and GraphQL APIs, built on `httpclient`. ADR-0101 holds its
+`go.vipengele.org/github`: a client for GitHub's REST and GraphQL APIs, which also reads the latest release
+tag from a web redirect and downloads files, built on `httpclient`. ADR-0101 holds its
 rules (two client types, the wait a rate limit decides, what a write is sent again after) and
 ADR-0085 the token and ETag rules. Read `doc.go` first. It requires `commons`, `resilience` and
 `httpclient`, each required at a tag and developed through the root `go.work` (ADR-0053).
@@ -24,10 +25,17 @@ golangci-lint run
 - A REST read goes through the helpers of `get.go`: `get` for one object, `list` for an array,
   `listWrapped` for an object with `total_count`, and `rest.ListWrappedWith` when the object also holds
   a string about the whole list. A list never has a loop of its own: every page is read or the call fails.
+  `rest.Pages` yields a page at a time to a caller that may stop early.
 - A GraphQL connection is read through `connection.page`, which refuses a null page or node, and a
   GraphQL author through `graphQLActor.actor`, which spells a bot as REST does.
 - A list GitHub ends at a cap goes through `rest.ListCapped` or `rest.ListWrappedCapped`, which fail it
   with the cap as `Limit`. No endpoint checks a cap itself.
+- Releases are read from the API (`releases.go`). `LatestReleaseTag` reads a web page through
+  `rest.Client.Page`: no credential, cookie jar, followed redirect, cache or retry, and any answer but a
+  redirect to a release tag page is an `*UnexpectedRedirectError`.
+- `Download` sends through `rest.Client.Download`, a client of its own with no credential, cache or
+  cookie jar. It logs nothing and its errors name no query, fragment or userinfo of a URL, since the
+  signed URL GitHub redirects to holds a credential. A change to it keeps both.
 - A GraphQL query goes through `Query` or `QueryPages`, never a hand-written document, and no
   mutation is exported.
 - A new method is listed in `TestOnlyAClientHasTheWrites` as a read or a write.

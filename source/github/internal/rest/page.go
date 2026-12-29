@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"net/http"
 	"net/url"
 	"slices"
@@ -82,14 +83,9 @@ func ListCapped[T any](ctx context.Context, c *Client, r Request, limit int, opt
 	read := 0
 
 	return paginate(ctx, c, r, opts, func(body []byte) ([]T, error) {
-		var items []T
-		if err := json.Unmarshal(body, &items); err != nil {
-			return nil, fmt.Errorf("github: list %s: %w", path, err)
-		}
-
-		// null decodes without an error and leaves items nil, where [] does not.
-		if items == nil {
-			return nil, fmt.Errorf("github: list %s: the answer is null", path)
+		items, err := decodeArray[T](path, body)
+		if err != nil {
+			return nil, err
 		}
 
 		read += len(items)
@@ -99,6 +95,21 @@ func ListCapped[T any](ctx context.Context, c *Client, r Request, limit int, opt
 
 		return items, nil
 	})
+}
+
+// decodeArray returns the items of body, a page of the list at path.
+func decodeArray[T any](path string, body []byte) ([]T, error) {
+	var items []T
+	if err := json.Unmarshal(body, &items); err != nil {
+		return nil, fmt.Errorf("github: list %s: %w", path, err)
+	}
+
+	// null decodes without an error and leaves items nil, where [] does not.
+	if items == nil {
+		return nil, fmt.Errorf("github: list %s: the answer is null", path)
+	}
+
+	return items, nil
 }
 
 // ListWrapped is List for a list GitHub answers as an object that holds the items under key and their
@@ -296,61 +307,94 @@ func decodeTotal(answer map[string]json.RawMessage) (int, error) {
 	return *total, nil
 }
 
-// paginate reads the pages of r, from 1, and joins what decode returns for each. The URL of the next
-// link is not requested: only its after parameter is taken from it, the cursor of a list GitHub refuses
-// to read deep by page, and sent in place of page. A page that names no next one ends the
-// list, whatever its size, since no such page is answered from the Cache. The page at MaxPages is read
-// without the Cache: a next relation restored to a 304 there fails a list that has shrunk to fit.
+// Pages is List one page at a time: it yields the items of each page and sends the request of a page
+// only when the caller asks for it. It yields an error once, with no items, and ends. More to read
+// after the MaxPages pages of opts is such an error.
+func Pages[T any](ctx context.Context, c *Client, r Request, opts ListOptions) iter.Seq2[[]T, error] {
+	path := requestPath(c.apiURL, r.Path)
+
+	return pages(ctx, c, r, opts, func(body []byte) ([]T, error) {
+		return decodeArray[T](path, body)
+	})
+}
+
+// paginate reads the pages of r and joins what decode returns for each.
 func paginate[T any](ctx context.Context, c *Client, r Request, opts ListOptions, decode func([]byte) ([]T, error)) ([]T, error) {
-	opts, err := opts.withDefaults()
-	if err != nil {
-		return nil, err
-	}
-
-	query := url.Values{}
-	for key, values := range r.Query {
-		query[key] = slices.Clone(values)
-	}
-
-	query.Set("per_page", strconv.Itoa(opts.PageSize))
-	r.Query = query
-	r.paginated = true
-
 	all := []T{}
-	after := ""
 
-	for page := 1; page <= opts.MaxPages; page++ {
-		if after == "" {
-			query.Del("after")
-			query.Set("page", strconv.Itoa(page))
-		} else {
-			query.Del("page")
-			query.Set("after", after)
-		}
-
-		r.uncached = page == opts.MaxPages
-
-		resp, err := c.Read(ctx, r)
-		if err != nil {
-			return nil, err
-		}
-
-		items, err := decode(resp.Body)
+	for items, err := range pages(ctx, c, r, opts, decode) {
 		if err != nil {
 			return nil, err
 		}
 
 		all = append(all, items...)
-
-		next, ok := nextLink(resp.Header.Values("Link"))
-		if !ok {
-			return all, nil
-		}
-
-		after = cursor(next)
 	}
 
-	return nil, &PageLimitError{Path: requestPath(c.apiURL, r.Path), PageSize: opts.PageSize, MaxPages: opts.MaxPages}
+	return all, nil
+}
+
+// pages reads the pages of r, from 1, and yields what decode returns for each. The URL of the next
+// link is not requested: only its after parameter is taken from it, the cursor of a list GitHub refuses
+// to read deep by page, and sent in place of page. A page that names no next one ends the
+// list, whatever its size, since no such page is answered from the Cache. The page at MaxPages is read
+// without the Cache: a next relation restored to a 304 there fails a list that has shrunk to fit.
+func pages[T any](ctx context.Context, c *Client, r Request, opts ListOptions, decode func([]byte) ([]T, error)) iter.Seq2[[]T, error] {
+	return func(yield func([]T, error) bool) {
+		opts, err := opts.withDefaults()
+		if err != nil {
+			yield(nil, err)
+
+			return
+		}
+
+		query := url.Values{}
+		for key, values := range r.Query {
+			query[key] = slices.Clone(values)
+		}
+
+		query.Set("per_page", strconv.Itoa(opts.PageSize))
+
+		request := r
+		request.Query = query
+		request.paginated = true
+
+		after := ""
+
+		for page := 1; page <= opts.MaxPages; page++ {
+			if after == "" {
+				query.Del("after")
+				query.Set("page", strconv.Itoa(page))
+			} else {
+				query.Del("page")
+				query.Set("after", after)
+			}
+
+			request.uncached = page == opts.MaxPages
+
+			resp, err := c.Read(ctx, request)
+			if err != nil {
+				yield(nil, err)
+
+				return
+			}
+
+			items, err := decode(resp.Body)
+			if err != nil {
+				yield(nil, err)
+
+				return
+			}
+
+			next, more := nextLink(resp.Header.Values("Link"))
+			if !yield(items, nil) || !more {
+				return
+			}
+
+			after = cursor(next)
+		}
+
+		yield(nil, &PageLimitError{Path: requestPath(c.apiURL, r.Path), PageSize: opts.PageSize, MaxPages: opts.MaxPages})
+	}
 }
 
 // cursor returns the after parameter of the URL next, or "" when it holds none or does not parse.

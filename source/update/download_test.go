@@ -6,10 +6,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -350,6 +354,513 @@ func TestDownloadFollowsRedirects(t *testing.T) {
 		if got := f.count(p); got != 1 {
 			t.Errorf("requests to %s = %d, want 1", p, got)
 		}
+	}
+}
+
+// assertNoSecret fails the test when secret is in the text of err, of an error in its chain, or in
+// what a formatting verb prints of one.
+func assertNoSecret(t *testing.T, err error, secret string) {
+	t.Helper()
+
+	for _, text := range []string{err.Error(), fmt.Sprintf("%+v", err), fmt.Sprintf("%#v", err)} {
+		if strings.Contains(text, secret) {
+			t.Errorf("%T holds the secret: %s", err, text)
+		}
+	}
+
+	// The chain is walked one error at a time.
+	switch e := err.(type) {
+	case interface{ Unwrap() error }:
+		if next := e.Unwrap(); next != nil {
+			assertNoSecret(t, next, secret)
+		}
+	case interface{ Unwrap() []error }:
+		for _, next := range e.Unwrap() {
+			assertNoSecret(t, next, secret)
+		}
+	}
+}
+
+func TestDownloadErrorHoldsNoRedirectURL(t *testing.T) {
+	t.Parallel()
+
+	const (
+		secret = "s3cr3t"
+		query  = "?sig=" + secret
+	)
+
+	// A listener closed at once leaves a port that refuses connections.
+	l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := l.Addr().String()
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	untrusted := httptest.NewUnstartedServer(http.NotFoundHandler())
+	untrusted.Config.ErrorLog = log.New(io.Discard, "", 0)
+	untrusted.StartTLS()
+	t.Cleanup(untrusted.Close)
+
+	tests := []struct {
+		name     string
+		location string
+		// dialErr, when set, is the error of connecting to the closed port.
+		dialErr     error
+		wantText    string
+		wantIs      error
+		wantTimeout bool
+	}{
+		{name: "refused connection", location: "http://" + closed + "/asset" + query, wantText: "dial tcp " + closed},
+		{
+			name:        "network timeout",
+			location:    "http://" + closed + "/asset" + query,
+			dialErr:     &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded},
+			wantText:    "timed out",
+			wantIs:      os.ErrDeadlineExceeded,
+			wantTimeout: true,
+		},
+		{
+			name:        "expired deadline",
+			location:    "http://" + closed + "/asset" + query,
+			dialErr:     context.DeadlineExceeded,
+			wantText:    "timed out",
+			wantIs:      context.DeadlineExceeded,
+			wantTimeout: true,
+		},
+		{
+			name:     "cancellation",
+			location: "http://" + closed + "/asset" + query,
+			dialErr:  context.Canceled,
+			wantText: "context canceled",
+			wantIs:   context.Canceled,
+		},
+		{name: "untrusted certificate", location: untrusted.URL + "/asset" + query, wantText: "tls: failed to verify certificate"},
+		{name: "Location that does not parse", location: "http://[::1/asset" + query, wantText: "its cause is withheld"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newFakeRelease(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Location", tc.location)
+				w.WriteHeader(http.StatusFound)
+			})
+			dir := t.TempDir()
+			cfg := f.config(t, dir)
+			cfg.HTTPClient = &http.Client{Transport: &http.Transport{
+				DisableKeepAlives: true,
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					if addr == closed && tc.dialErr != nil {
+						return nil, tc.dialErr
+					}
+
+					return (&net.Dialer{}).DialContext(ctx, network, addr)
+				},
+			}}
+
+			a, err := cfg.Download(context.Background(), f.selection())
+			if err == nil {
+				_ = a.Close()
+				t.Fatal("Download() error = nil, want one")
+			}
+
+			assertNoSecret(t, err, secret)
+
+			var urlErr *url.Error
+			if errors.As(err, &urlErr) {
+				t.Errorf("err = %v, want no *url.Error in its chain", err)
+			}
+			if want := "update: GET " + f.url(dlArchivePath) + ": "; !strings.HasPrefix(err.Error(), want) {
+				t.Errorf("err = %q, want the prefix %q", err, want)
+			}
+			if !strings.Contains(err.Error(), tc.wantText) {
+				t.Errorf("err = %q, want it to hold %q", err, tc.wantText)
+			}
+			if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
+				t.Errorf("errors.Is(%v, %v) = false, want true", err, tc.wantIs)
+			}
+			var timeoutErr *TimeoutError
+			if got := errors.As(err, &timeoutErr); got != tc.wantTimeout {
+				t.Errorf("err = %v, is a *TimeoutError = %t, want %t", err, got, tc.wantTimeout)
+			}
+			assertDirEmpty(t, dir)
+		})
+	}
+}
+
+// roundTripperFunc is an [http.RoundTripper] made of a function.
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// failingBody is a response body whose every read fails with err.
+type failingBody struct{ err error }
+
+func (b failingBody) Read([]byte) (int, error) { return 0, b.err }
+
+func (failingBody) Close() error { return nil }
+
+// downloadError returns the error of downloading sel, failing the test when there is none.
+func downloadError(t *testing.T, cfg Config, sel Selection) error {
+	t.Helper()
+
+	a, err := cfg.Download(context.Background(), sel)
+	if err == nil {
+		_ = a.Close()
+		t.Fatal("Download() error = nil, want one")
+	}
+
+	return err
+}
+
+func TestDownloadRedirectedStatusHoldsNoBody(t *testing.T) {
+	t.Parallel()
+
+	const secret = "s3cr3t"
+
+	f := newFakeAssets(t, map[string]http.HandlerFunc{
+		dlChecksumsPath: serveBody(dlChecksums()),
+		dlArchivePath:   redirectHandler("/signed?sig=" + secret),
+		"/signed": func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, "denied: "+r.URL.RawQuery)
+		},
+	})
+
+	err := downloadError(t, f.config(t, t.TempDir()), f.selection())
+	assertNoSecret(t, err, secret)
+	wantStatus(dlArchivePath, http.StatusForbidden, "")(t, f, err)
+}
+
+func TestDownloadBodyErrorHoldsNoRedirectURL(t *testing.T) {
+	t.Parallel()
+
+	const secret = "s3cr3t"
+
+	quoting := errors.New("reading /signed?sig=" + secret)
+
+	causes := []struct {
+		name        string
+		err         error
+		wantText    string
+		wantTimeout bool
+	}{
+		{name: "unknown cause", err: quoting, wantText: "its cause is withheld"},
+		{name: "wrapped io.EOF", err: fmt.Errorf("reading /signed?sig=%s: %w", secret, io.EOF), wantText: "EOF"},
+		{
+			name:        "timeout",
+			err:         &url.Error{Op: "Get", URL: "/signed?sig=" + secret, Err: os.ErrDeadlineExceeded},
+			wantText:    "the request timed out",
+			wantTimeout: true,
+		},
+	}
+
+	for _, path := range []string{dlArchivePath, dlChecksumsPath} {
+		for _, tc := range causes {
+			t.Run(filepath.Base(path)+" "+tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				redirect := redirectHandler("/signed?sig=" + secret)
+				f := newFakeRelease(t, nil, redirect)
+				if path == dlChecksumsPath {
+					f = newFakeRelease(t, redirect, nil)
+				}
+
+				dir := t.TempDir()
+				cfg := f.config(t, dir)
+				base := cfg.HTTPClient.Transport
+				cfg.HTTPClient = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path != "/signed" {
+						return base.RoundTrip(r)
+					}
+
+					return &http.Response{StatusCode: http.StatusOK, ContentLength: -1, Body: failingBody{tc.err}, Request: r}, nil
+				})}
+
+				err := downloadError(t, cfg, f.selection())
+				assertNoSecret(t, err, secret)
+				if !strings.Contains(err.Error(), tc.wantText) {
+					t.Errorf("err = %q, want it to hold %q", err, tc.wantText)
+				}
+				if !errors.Is(err, tc.err) {
+					t.Errorf("errors.Is(%v, the read error) = false, want true", err)
+				}
+				var timeoutErr *TimeoutError
+				if got := errors.As(err, &timeoutErr); got != tc.wantTimeout {
+					t.Errorf("err = %v, is a *TimeoutError = %t, want %t", err, got, tc.wantTimeout)
+				}
+
+				// A *TimeoutError is a net.Error itself, so its cause is the one asked.
+				cause := err
+				if timeoutErr != nil {
+					cause = timeoutErr.Err
+				}
+				var netErr *requestError
+				if !errors.As(cause, &netErr) {
+					t.Fatalf("errors.As(%v) found no *requestError", cause)
+				}
+				if netErr.Timeout() != tc.wantTimeout || netErr.Temporary() != tc.wantTimeout {
+					t.Errorf("Timeout() = %t, Temporary() = %t, want both %t", netErr.Timeout(), netErr.Temporary(), tc.wantTimeout)
+				}
+				assertDirEmpty(t, dir)
+			})
+		}
+	}
+}
+
+func TestDownloadUnfollowedRedirectKeepsNoBody(t *testing.T) {
+	t.Parallel()
+
+	const secret = "s3cr3t"
+
+	f := newFakeRelease(t, nil, redirectHandler("/signed?sig="+secret))
+	cfg := f.config(t, t.TempDir())
+	cfg.HTTPClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+	assertNoSecret(t, downloadError(t, cfg, f.selection()), secret)
+}
+
+// refusedRedirectError is the error of a caller's CheckRedirect.
+type refusedRedirectError struct {
+	location string
+	err      error
+}
+
+func (e *refusedRedirectError) Error() string { return "policy refuses " + e.location }
+
+func (e *refusedRedirectError) Unwrap() error { return e.err }
+
+func TestDownloadRedirectRefusedByTheCaller(t *testing.T) {
+	t.Parallel()
+
+	const secret = "s3cr3t"
+
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "plain"},
+		{name: "wrapping a *url.Error", err: &url.Error{Op: "Get", URL: "/signed?sig=" + secret, Err: io.EOF}},
+		{name: "wrapping ErrUseLastResponse", err: http.ErrUseLastResponse},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newFakeRelease(t, nil, redirectHandler("/signed?sig="+secret))
+			cfg := f.config(t, t.TempDir())
+			cfg.HTTPClient.CheckRedirect = func(r *http.Request, _ []*http.Request) error {
+				return &refusedRedirectError{location: r.URL.String(), err: tc.err}
+			}
+
+			err := downloadError(t, cfg, f.selection())
+			assertNoSecret(t, err, secret)
+			if want := "policy refuses " + f.url("/signed"); !strings.HasSuffix(err.Error(), want) {
+				t.Errorf("err = %q, want the suffix %q", err, want)
+			}
+			var refused *refusedRedirectError
+			if !errors.As(err, &refused) {
+				t.Errorf("errors.As(%v) did not find the caller's error", err)
+			}
+			var urlErr *url.Error
+			if errors.As(err, &urlErr) {
+				t.Errorf("err = %v, want no *url.Error in its chain", err)
+			}
+			if got := f.count("/signed"); got != 0 {
+				t.Errorf("requests to the refused location = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestDownloadRefusalHoldsNoUserinfo(t *testing.T) {
+	t.Parallel()
+
+	const secret = "s3cr3t"
+
+	var f *fakeAssets
+	f = newFakeRelease(t, nil, func(w http.ResponseWriter, r *http.Request) {
+		redirectHandler(strings.Replace(f.url("/signed"), "://", "://user:"+secret+"@", 1))(w, r)
+	})
+	cfg := f.config(t, t.TempDir())
+	cfg.HTTPClient.CheckRedirect = func(r *http.Request, _ []*http.Request) error {
+		return &refusedRedirectError{location: r.URL.String()}
+	}
+
+	err := downloadError(t, cfg, f.selection())
+	assertNoSecret(t, err, secret)
+	if want := "update: GET " + f.url(dlArchivePath) + ": policy refuses " + f.url("/signed"); err.Error() != want {
+		t.Errorf("err = %q, want %q", err, want)
+	}
+}
+
+// The second server is reached through a Location that holds userinfo, from a URL that holds a query.
+func TestDownloadSendsNoCredentialOfARedirect(t *testing.T) {
+	t.Parallel()
+
+	const secret = "s3cr3t"
+
+	headers := make(chan http.Header, 1)
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers <- r.Header.Clone()
+		serveBody(dlContent)(w, r)
+	}))
+	t.Cleanup(second.Close)
+
+	f := newFakeAssets(t, map[string]http.HandlerFunc{
+		dlChecksumsPath: serveBody(dlChecksums()),
+		dlArchivePath:   redirectHandler("/signed?sig=" + secret),
+		"/signed":       redirectHandler(strings.Replace(second.URL, "://", "://user:"+secret+"@", 1) + "/asset"),
+	})
+	cfg := f.config(t, t.TempDir())
+	cfg.HTTPClient = &http.Client{}
+
+	a, err := cfg.Download(context.Background(), f.selection())
+	if err != nil {
+		t.Fatalf("Download() error = %v", err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	got := <-headers
+	for _, name := range []string{"Referer", "Authorization"} {
+		if values := got.Values(name); len(values) != 0 {
+			t.Errorf("%s = %q, want none", name, values)
+		}
+	}
+	if cfg.HTTPClient.Transport != nil {
+		t.Error("Download set Transport on the caller's client")
+	}
+}
+
+// typedCause is an error of a Transport that a caller finds with errors.As.
+type typedCause struct{ text string }
+
+func (e *typedCause) Error() string { return e.text }
+
+func TestDownloadErrorBeforeAResponseKeepsItsCause(t *testing.T) {
+	t.Parallel()
+
+	for _, cause := range []error{
+		errors.New("Proxy Authentication Required"),
+		&typedCause{"Proxy Authentication Required"},
+	} {
+		f := newFakeRelease(t, nil, nil)
+		cfg := f.config(t, t.TempDir())
+		cfg.HTTPClient = &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return nil, cause
+		})}
+
+		err := downloadError(t, cfg, f.selection())
+		if want := `Get "` + f.url(dlChecksumsPath) + `": Proxy Authentication Required`; err.Error() != want {
+			t.Errorf("err = %q, want %q", err, want)
+		}
+		if !errors.Is(err, cause) {
+			t.Errorf("errors.Is(%v, the cause) = false, want true", err)
+		}
+		var typed *typedCause
+		if _, want := cause.(*typedCause); errors.As(err, &typed) != want {
+			t.Errorf("errors.As(%v) found a *typedCause = %t, want %t", err, !want, want)
+		}
+	}
+}
+
+func TestDownloadBodyErrorKeepsItsCauseUnlessRedirected(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		// noRequest has the Transport leave the Request of its response nil.
+		noRequest bool
+		wantText  string
+		wantTyped bool
+	}{
+		{name: "not redirected", wantText: "reset by the proxy", wantTyped: true},
+		{name: "response without its request", noRequest: true, wantText: "the request failed; its cause is withheld because its text can quote a signed URL"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newFakeRelease(t, nil, nil)
+			cfg := f.config(t, t.TempDir())
+			cfg.HTTPClient = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				resp := &http.Response{StatusCode: http.StatusOK, ContentLength: -1, Body: failingBody{&typedCause{"reset by the proxy"}}, Request: r}
+				if tc.noRequest {
+					resp.Request = nil
+				}
+
+				return resp, nil
+			})}
+
+			err := downloadError(t, cfg, f.selection())
+			if want := "update: GET " + f.url(dlChecksumsPath) + ": reading checksums: " + tc.wantText; err.Error() != want {
+				t.Errorf("err = %q, want %q", err, want)
+			}
+			var typed *typedCause
+			if got := errors.As(err, &typed); got != tc.wantTyped {
+				t.Errorf("errors.As(%v) found a *typedCause = %t, want %t", err, got, tc.wantTyped)
+			}
+		})
+	}
+}
+
+func TestDownloadCutsARefusalThatStartsWithAQuery(t *testing.T) {
+	t.Parallel()
+
+	const secret = "s3cr3t"
+
+	f := newFakeRelease(t, nil, redirectHandler("/signed?sig="+secret))
+	cfg := f.config(t, t.TempDir())
+	cfg.HTTPClient.CheckRedirect = func(r *http.Request, _ []*http.Request) error {
+		return errors.New("?" + r.URL.RawQuery)
+	}
+
+	err := downloadError(t, cfg, f.selection())
+	assertNoSecret(t, err, secret)
+	if want := "update: GET " + f.url(dlArchivePath) + ": "; err.Error() != want {
+		t.Errorf("err = %q, want %q", err, want)
+	}
+}
+
+func TestDownloadHonoursErrUseLastResponse(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeRelease(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "/signed")
+		w.WriteHeader(http.StatusFound)
+	})
+	cfg := f.config(t, t.TempDir())
+	cfg.HTTPClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+	wantStatus(dlArchivePath, http.StatusFound, "")(t, f, downloadError(t, cfg, f.selection()))
+}
+
+func TestDownloadStopsARedirectLoop(t *testing.T) {
+	t.Parallel()
+
+	const secret = "s3cr3t"
+
+	f := newFakeRelease(t, nil, redirectHandler(dlArchivePath+"?sig="+secret))
+	cfg := f.config(t, t.TempDir())
+
+	err := downloadError(t, cfg, f.selection())
+	assertNoSecret(t, err, secret)
+	if !errors.Is(err, errTooManyRedirects) || !strings.HasSuffix(err.Error(), errTooManyRedirects.Error()) {
+		t.Errorf("err = %v, want %v", err, errTooManyRedirects)
+	}
+	if got := f.count(dlArchivePath); got != maxRedirects {
+		t.Errorf("requests = %d, want %d", got, maxRedirects)
+	}
+	if cfg.HTTPClient.CheckRedirect != nil {
+		t.Error("Download set CheckRedirect on the caller's client")
 	}
 }
 

@@ -54,8 +54,8 @@ wrote it.
 | An HTTP request | `httpserver` | the fixed chain: host and origin checks, then authentication, then the body limit (ADR-0084) |
 | A request path that skips authentication | `httpserver/auth.go` | with listed paths, only a canonical path can match, so no escape or `..` reaches a protected handler (ADR-0084); a handler whose `ServerConfigurer` returns an `Unauthenticated` predicate decides alone, on the path as sent, and has to match exactly as it routes (ADR-0067) |
 | `X-Correlation-Id`, `X-Upstream-Id`, `X-Upstream-Service` and `X-Request-Id` | `httpserver/requestid.go` | well-formed values only, and only as labels: they never decide access (ADRs 0056 and 0064) |
-| A redirect | `httpclient`, `update/githubauth.go`, `github/internal/rest/redirect.go` | credentials are removed when it leaves the authority; the GitHub token is sent to the API host only (ADR-0085). A caller's own redirect rule in `httpclient` (`NewEngineWithRedirects`, or a `NewClientEngine` client's `CheckRedirect`) replaces the default one whole, its removal of credentials included, unless that rule ends by calling `RedirectPolicy.CheckRedirect`. `github` refuses a redirect off the origin (scheme, host and port) of the request, a caller's own `http.Client` included, and follows none that changes the method; its `Token`, an App's JWT and an installation token are sent to the API origin alone, and a caller's own `Credential` is bound by contract to do the same |
-| A response body | `httpclient`, `github`, `update`, `ai/anthropic` | its size is capped; `httpclient` leaves the body to the caller in `RoundTrip`, so an adapter that uses it sets its own cap, as `ai/anthropic` does; `github` caps a success body at 32 MiB unless `WithMaxResponseBytes` sets another cap, and reads at most 64 KiB of an error body |
+| A redirect | `httpclient`, `update/githubauth.go`, `github/internal/rest/redirect.go` | credentials are removed when it leaves the authority; the GitHub token is sent to the API host only (ADR-0085). A caller's own redirect rule in `httpclient` (`NewEngineWithRedirects`, or a `NewClientEngine` client's `CheckRedirect`) replaces the default one whole, its removal of credentials included, unless that rule ends by calling `RedirectPolicy.CheckRedirect`. `github` refuses a redirect off the origin (scheme, host and port) of the request, a caller's own `http.Client` included, and follows none that changes the method; its `Token`, an App's JWT and an installation token are sent to the API origin alone, and a caller's own `Credential` is bound by contract to do the same. A `github` `Download` is the exception: it sends no credential and follows redirects to other hosts, refusing one from https to http. A download and a web page go to hosts other than the API's through the Transport of a `WithHTTPClient` client, which must add no credential |
+| A response body | `httpclient`, `github`, `update`, `ai/anthropic` | its size is capped; `httpclient` leaves the body to the caller in `RoundTrip`, so an adapter that uses it sets its own cap, as `ai/anthropic` does; `github` caps a success body at 32 MiB unless `WithMaxResponseBytes` sets another cap, and reads at most 64 KiB of an error body; a `Download` is capped by the `MaxBytes` the caller has to give |
 | A file name from a bucket | `filestore/disk.go` | the disk copy is named by a hash, so the name never becomes a path (ADR-0061) |
 | Names and values in a service definition | `daemon/service` | validated, then escaped for systemd or launchd; programs start from an argument list, never a shell |
 | Values rendered into an install script or a GoReleaser config | `update/installscript`, `update/goreleaser` | quoted for the target language, in one replacement pass |
@@ -66,7 +66,7 @@ wrote it.
 | Data | In logs and telemetry |
 |---|---|
 | Opaque internal IDs | allowed |
-| Request URLs, query included | allowed: they carry nothing private, as said below |
+| Request URLs, query included | allowed: they carry nothing private, as said below. Exception: the signed URL a download is redirected to |
 | Credentials, session tokens, reset tokens | never |
 | Contact details, email addresses included | never |
 | Whole request or user objects | only when redacted |
@@ -75,10 +75,16 @@ wrote it.
 - **We assume, and trust, that the URL of a request carries no private information**: no credential, no
   token and no personal data in its userinfo, path, query or fragment. So a URL is logged, named in an
   error, served on `/status` and exported in a span as it is, and no library strips, masks or withholds
-  any part of it. Whoever puts private data in a URL has the defect, and the fix is to send that data in
-  a header or a body. A URL that shows up in a log, an error or a span is not a finding.
+  any part of it, except the signed URL a download is redirected to. Whoever puts private data in a URL
+  has the defect, and the fix is to send that data in a header or a body. A URL that shows up in a log,
+  an error or a span is not a finding, except that signed URL.
 - That covers the URLs of HTTP requests, sent and received. A connection string, such as a database URL or
-  a telemetry collector's endpoint, holds a credential by design and stays a secret.
+  a telemetry collector's endpoint, holds a credential by design and stays a secret. So does the signed URL
+  GitHub redirects a download to: `github`'s `Download` writes no log record, and its errors name each URL
+  without its query, fragment and userinfo. `update`'s download errors name the asset URL, not the
+  redirected one, except that a refusal by the caller's `CheckRedirect` can name the host and path
+  redirected to, never userinfo, a query or a fragment. `update` drops the userinfo of a redirect's target
+  and sends it no `Referer`.
 - **Library code never logs what the table forbids. The application's redaction rules cover what the
   application passes in.**
 - **A function that takes an ID assumes it is opaque**, so the ID may be logged. Passing an email address, a

@@ -55,6 +55,12 @@ func TestAnEmptyUserAgentIsAnError(t *testing.T) {
 	}
 }
 
+func TestATimeoutOfNothingIsAnError(t *testing.T) {
+	if _, err := NewReadClient("tool", "", WithTimeout(0)); err == nil {
+		t.Error("NewReadClient() built a client with a timeout of zero")
+	}
+}
+
 func TestANilCredentialIsAnError(t *testing.T) {
 	if _, err := NewClient("tool", nil); err == nil {
 		t.Error("NewClient() built a client with a nil credential")
@@ -131,9 +137,11 @@ func TestATokenIsNeverWritten(t *testing.T) {
 // Each method is listed here as a read or a write, so that no write reaches a ReadClient unnoticed.
 func TestOnlyAClientHasTheWrites(t *testing.T) {
 	reading, writing := []string{
-		"BlockedBy", "CheckRuns", "CombinedStatus", "CommitStatuses", "FileContent", "Issue", "IssueComment", "IssueComments", "IssueEvents", "Issues", "Labels",
+		"BlockedBy", "CheckRuns", "CombinedStatus", "CommitStatuses", "Download", "FileContent", "Issue",
+		"IssueComment", "IssueComments", "IssueEvents", "Issues", "Labels", "LatestRelease", "LatestReleaseTag",
 		"ParentIssue", "Permission", "PullRequest", "PullRequestFiles", "PullRequestStack", "Query", "QueryPages",
-		"ReviewComments", "ReviewThreads", "Reviews", "SubIssues", "Viewer", "WorkflowRun", "WorkflowRuns",
+		"ReleaseByTag", "ReleasePages", "Releases", "ReviewComments", "ReviewThreads", "Reviews", "SubIssues",
+		"Viewer", "WorkflowRun", "WorkflowRuns",
 	}, []string{}
 
 	if got := methodNames(&ReadClient{}); !slices.Equal(got, reading) {
